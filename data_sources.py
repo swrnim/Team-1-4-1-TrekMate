@@ -56,6 +56,172 @@ def get_weather(latitude: float, longitude: float, travel_date: date) -> dict:
     }
 
 
+def get_weather_forecast(
+    latitude: float,
+    longitude: float,
+    travel_date: date,
+    duration: int = 4
+) -> dict:
+    """
+    Fetch recent weather data and a forecast for a trekking destination.
+
+    Calculates:
+    - Daily mean temperature (T2M)
+    - Daily precipitation
+    - 3-day rainfall sum
+    - 7-day rainfall sum
+    - 30-day rainfall sum
+    - 7-day average temperature
+
+    Rolling windows include the selected date.
+    """
+
+    url = "https://api.open-meteo.com/v1/forecast"
+
+    params = {
+        "latitude": latitude,
+        "longitude": longitude,
+        "daily": (
+            "temperature_2m_mean,"
+            "temperature_2m_max,"
+            "precipitation_sum,"
+            "precipitation_probability_max,"
+            "wind_speed_10m_max"
+        ),
+        "past_days": 30,
+        "forecast_days": 16,
+        "timezone": "auto"
+    }
+
+    response = requests.get(
+        url,
+        params=params,
+        headers=HEADERS,
+        timeout=TIMEOUT
+    )
+
+    response.raise_for_status()
+
+    daily = response.json().get("daily", {})
+
+    if not daily or not daily.get("time"):
+        return {
+            "available": False,
+            "message": "Weather data was unavailable."
+        }
+
+    df = pd.DataFrame({
+        "date": pd.to_datetime(daily["time"]),
+        "T2M": daily.get("temperature_2m_mean", []),
+        "temperature_max": daily.get("temperature_2m_max", []),
+        "precipitation": daily.get("precipitation_sum", []),
+        "precipitation_probability": daily.get(
+            "precipitation_probability_max", []
+        ),
+        "wind_speed_max": daily.get("wind_speed_10m_max", [])
+    })
+
+    # Calculate rolling weather features.
+    df["rainfall_3day_sum"] = (
+        df["precipitation"].rolling(3, min_periods=3).sum()
+    )
+
+    df["rainfall_7day_sum"] = (
+        df["precipitation"].rolling(7, min_periods=7).sum()
+    )
+
+    df["rainfall_30day_sum"] = (
+        df["precipitation"].rolling(30, min_periods=30).sum()
+    )
+
+    df["temp_7day_avg"] = (
+        df["T2M"].rolling(7, min_periods=7).mean()
+    )
+
+    target_date = pd.Timestamp(travel_date)
+
+    target_rows = df[df["date"] == target_date]
+
+    if target_rows.empty:
+        return {
+            "available": False,
+            "message": (
+                "The selected date is outside the available "
+                "weather data range."
+            )
+        }
+
+    target = target_rows.iloc[0]
+
+    model_features = {
+        "T2M": target["T2M"],
+        "precipitation": target["precipitation"],
+        "rainfall_3day_sum": target["rainfall_3day_sum"],
+        "rainfall_7day_sum": target["rainfall_7day_sum"],
+        "rainfall_30day_sum": target["rainfall_30day_sum"],
+        "temp_7day_avg": target["temp_7day_avg"]
+    }
+
+    # Display only the selected date and following forecast days.
+    forecast_df = df[
+        (df["date"] >= target_date) &
+        (df["date"] < target_date + pd.Timedelta(days=duration))
+    ].copy()
+
+    forecast_df["date"] = forecast_df["date"].dt.strftime("%Y-%m-%d")
+
+    return {
+        "available": True,
+        "date": travel_date.isoformat(),
+        "model_features": model_features,
+        "forecast": forecast_df,
+        "note": (
+            "Weather data is supplied by Open-Meteo. "
+            "Forecasts are not mountain observations. "
+            "Rolling values combine the available recent weather "
+            "data and forecast data."
+        )
+    }
+
+
+
+def get_district_from_coordinates(latitude: float, longitude: float):
+    """
+    Use OpenStreetMap reverse geocoding to identify the district.
+    """
+
+    url = "https://nominatim.openstreetmap.org/reverse"
+
+    response = requests.get(
+        url,
+        params={
+            "lat": latitude,
+            "lon": longitude,
+            "format": "jsonv2",
+            "addressdetails": 1,
+            "zoom": 10
+        },
+        headers=HEADERS,
+        timeout=TIMEOUT
+    )
+
+    response.raise_for_status()
+
+    address = response.json().get("address", {})
+
+    district = (
+        address.get("county")
+        or address.get("state_district")
+        or address.get("district")
+    )
+
+    if not district:
+        return None
+
+    return district.strip().lower()
+
+
+
 def _records_from_payload(payload):
     if isinstance(payload, list):
         return payload
