@@ -14,43 +14,99 @@ st.set_page_config(page_title="Nepal Trek Intelligence System", page_icon="🏔�
 st.title("🏔️ Nepal Trek Intelligence System")
 st.caption("A hackathon MVP combining OpenStreetMap, weather, disaster records and experimental ML.")
 
-st.warning(
-    "SAFETY NOTICE: This is an experimental planning demo, not a navigation system or an official warning service. "
-    "Its ML scores are trained on synthetic demonstration data and must not be used to decide whether a trek is safe. "
-    "Always check current notices from Nepal's Department of Hydrology and Meteorology, local authorities, park offices "
-    "and experienced guides before travelling."
-)
+LOCATIONS = {
+    "Kathmandu": (27.7172, 85.3240),
+    "Pokhara": (28.2096, 83.9856),
+    "Lukla": (27.6878, 86.7314),
+    "Namche Bazaar": (27.8053, 86.7106),
+    "Everest Base Camp": (28.0026, 86.8528),
+    "Jiri": (27.6300, 86.2300),
+    "Syabrubesi": (28.1667, 85.3500),
+    "Dhunche": (28.1050, 85.3000),
+    "Nayapul": (28.3667, 83.7500),
+    "Ghandruk": (28.3760, 83.8060),
+    "Ghorepani": (28.4000, 83.6900),
+    "Poon Hill": (28.4010, 83.6910),
+    "Australian Camp": (28.3510, 83.8150),
+    "Annapurna Base Camp": (28.5300, 83.8780),
+    "Chame": (28.5500, 84.2400),
+    "Manang": (28.6667, 84.0167),
+    "Muktinath": (28.8167, 83.8710),
+    "Jomsom": (28.7800, 83.7230)
+}
 
 with st.sidebar:
-    st.header("Trek details")
-    start_text = st.text_input("Starting location", "Pokhara, Nepal")
-    destination_text = st.text_input("Trekking destination", "Australian Camp, Nepal")
-    travel_date = st.date_input("Travel date", value=date.today() + timedelta(days=3), min_value=date.today())
-    duration = st.number_input("Duration (days)", min_value=1, max_value=60, value=4, step=1)
-    submitted = st.button("Analyse trek", type="primary", use_container_width=True)
-    st.divider()
-    st.caption("Data sources: OpenStreetMap / BRouter, Open-Meteo and BIPAD Portal. Network access is required.")
+    st.header("Trek Planner")
+
+    st.markdown("### Select your route")
+
+    start_name = st.selectbox(
+        "Starting Location",
+        options=list(LOCATIONS.keys()),
+        index=list(LOCATIONS.keys()).index("Pokhara"),
+        key="start_location"
+    )
+
+    destination_name = st.selectbox(
+        "Trekking Destination",
+        options=list(LOCATIONS.keys()),
+        index=list(LOCATIONS.keys()).index("Australian Camp"),
+        key="destination_location"
+    )
+
+    st.markdown("---")
+        
+    travel_date = st.date_input("Travel Date")
+    duration = st.number_input(
+        "Duration (days)",
+        min_value=1,
+        max_value=60,
+        value=4
+    )
+
+    submitted = st.button("Analyse Trek", type="primary")
+
+start = {
+    "lat": LOCATIONS[start_name][0],
+    "lon": LOCATIONS[start_name][1],
+    "display_name": start_name
+}
+
+destination = {
+    "lat": LOCATIONS[destination_name][0],
+    "lon": LOCATIONS[destination_name][1],
+    "display_name": destination_name
+}
 
 if "analysis" not in st.session_state:
     st.session_state.analysis = None
 
 if submitted:
-    if not start_text.strip() or not destination_text.strip():
-        st.error("Enter both a starting location and a destination.")
+    if start_name == destination_name:
+        st.error("Starting location and destination cannot be the same.")
     else:
         with st.spinner("Collecting map, weather and historical hazard data..."):
             try:
-                start = geocode_place(start_text)
-                destination = geocode_place(destination_text)
+                start = {
+                    "lat": LOCATIONS[start_name][0],
+                    "lon": LOCATIONS[start_name][1],
+                    "display_name": start_name
+                }
+
+                destination = {
+                    "lat": LOCATIONS[destination_name][0],
+                    "lon": LOCATIONS[destination_name][1],
+                    "display_name": destination_name
+                }
                 routes = get_trekking_routes(start, destination)
                 weather = get_weather(destination["lat"], destination["lon"], travel_date)
                 disasters = get_bipad_records()
-                risk = estimate_risks(weather, disasters, destination_text)
+                risk = estimate_risks(weather, disasters, destination_name)
                 st.session_state.analysis = {
                     "start": start, "destination": destination, "routes": routes,
                     "weather": weather, "disasters": disasters, "risk": risk,
                     "travel_date": travel_date, "duration": int(duration),
-                    "start_text": start_text, "destination_text": destination_text
+                    "start_name": start_name, "destination_name": destination_name
                 }
             except Exception as exc:
                 st.error(f"Could not complete the analysis: {exc}")
@@ -59,7 +115,7 @@ if submitted:
 data = st.session_state.analysis
 
 if data:
-    st.subheader(f'{data["start_text"]} → {data["destination_text"]}')
+    st.subheader(f'{data["start_name"]} → {data["destination_name"]}')
     c1, c2, c3 = st.columns(3)
     c1.metric("Travel date", data["travel_date"].strftime("%d %b %Y"))
     c2.metric("Planned duration", f'{data["duration"]} days')
@@ -88,11 +144,11 @@ if data:
             )
             folium.Marker(
                 [data["start"]["lat"], data["start"]["lon"]],
-                tooltip="Start: " + data["start_text"], icon=folium.Icon(color="green")
+                tooltip="Start: " + data["start_name"], icon=folium.Icon(color="green")
             ).add_to(m)
             folium.Marker(
                 [data["destination"]["lat"], data["destination"]["lon"]],
-                tooltip="Destination: " + data["destination_text"], icon=folium.Icon(color="red")
+                tooltip="Destination: " + data["destination_name"], icon=folium.Icon(color="red")
             ).add_to(m)
             colors = ["blue", "purple", "orange"]
             for i, route in enumerate(data["routes"]):
@@ -142,7 +198,7 @@ if data:
         if st.button("Generate itinerary and hazard notes"):
             with st.spinner("Preparing itinerary..."):
                 result = make_itinerary(
-                    data["start_text"], data["destination_text"], data["travel_date"],
+                    data["start_name"], data["destination_name"], data["travel_date"],
                     data["duration"], data["routes"], data["weather"], data["risk"]
                 )
                 st.session_state["itinerary_result"] = result
