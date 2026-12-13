@@ -232,38 +232,391 @@ def _records_from_payload(payload):
     return []
 
 
+
+def _extract_incident_coordinates(rec):
+    """Extract latitude/longitude from common BIPAD response formats."""
+
+    candidates = [rec]
+
+    for key in ("location", "point", "coordinates_data"):
+        value = rec.get(key)
+        if isinstance(value, dict):
+            candidates.append(value)
+
+    for item in candidates:
+        lat = item.get("latitude", item.get("lat"))
+        lon = item.get("longitude", item.get("lon", item.get("lng")))
+
+        try:
+            if lat is not None and lon is not None:
+                return float(lat), float(lon)
+        except (TypeError, ValueError):
+            pass
+
+    # GeoJSON coordinates are [longitude, latitude].
+    geometry = rec.get("geometry")
+
+    if isinstance(geometry, dict):
+        coords = geometry.get("coordinates")
+
+        if isinstance(coords, (list, tuple)) and len(coords) >= 2:
+            try:
+                return float(coords[1]), float(coords[0])
+            except (TypeError, ValueError):
+                pass
+
+    return None, None
+
+
 def get_bipad_records() -> pd.DataFrame:
-    """
-    Try public BIPAD incident/event endpoints.
-    The portal schema and public access can change; failures return an empty table.
-    """
+    """Retrieve recent BIPAD records, preserving coordinates when available."""
+
     base = "https://bipadportal.gov.np/api/v1"
     candidates = [f"{base}/incident/", f"{base}/event/"]
+
     for url in candidates:
         try:
-            response = requests.get(url, params={"limit": 100, "ordering": "-id"},
-                                    headers=HEADERS, timeout=TIMEOUT)
+            response = requests.get(
+                url,
+                params={"limit": 100, "ordering": "-id"},
+                headers=HEADERS,
+                timeout=TIMEOUT
+            )
+
             if response.status_code in (401, 403, 404):
                 continue
+
             response.raise_for_status()
             records = _records_from_payload(response.json())
-            if records:
-                rows = []
-                for rec in records:
-                    if not isinstance(rec, dict):
-                        continue
-                    # Preserve common descriptive fields without assuming one fixed API schema.
-                    rows.append({
-                        "id": rec.get("id"),
-                        "title": rec.get("title") or rec.get("name") or rec.get("event_name"),
-                        "hazard": rec.get("hazard") or rec.get("hazard_type") or rec.get("event_type"),
-                        "district": rec.get("district") or rec.get("district_name"),
-                        "date": rec.get("incident_on") or rec.get("date") or rec.get("created_on"),
-                        "source_endpoint": url.rsplit("/", 1)[-2]
-                    })
-                df = pd.DataFrame(rows)
-                if not df.empty:
-                    return df
+
+            if not records:
+                continue
+
+            rows = []
+
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+
+                lat, lon = _extract_incident_coordinates(rec)
+
+                rows.append({
+                    "id": rec.get("id"),
+                    "title": (
+                        rec.get("title")
+                        or rec.get("name")
+                        or rec.get("event_name")
+                    ),
+                    "hazard": (
+                        rec.get("hazard")
+                        or rec.get("hazard_type")
+                        or rec.get("event_type")
+                    ),
+                    "district": (
+                        rec.get("district")
+                        or rec.get("district_name")
+                    ),
+                    "date": (
+                        rec.get("incident_on")
+                        or rec.get("date")
+                        or rec.get("created_on")
+                    ),
+                    "latitude": lat,
+                    "longitude": lon,
+                    "source_endpoint": url.rsplit("/", 1)[-2]
+                })
+
+            df = pd.DataFrame(rows)
+
+            if not df.empty:
+                return df
+
         except (requests.RequestException, ValueError, TypeError):
-            pass
-    return pd.DataFrame(columns=["id", "title", "hazard", "district", "date", "source_endpoint"])
+            continue
+
+    return pd.DataFrame(columns=[
+        "id", "title", "hazard", "district", "date",
+        "latitude", "longitude", "source_endpoint"
+    ])
+
+
+import math
+
+
+def _sample_route_coordinates(route, max_points=15):
+    """Select evenly spaced coordinates from a route."""
+
+    coords = route.get("coordinates", [])
+
+    if not coords:
+        return []
+
+    if len(coords) <= max_points:
+        return coords
+
+    indices = [
+        round(i * (len(coords) - 1) / (max_points - 1))
+        for i in range(max_points)
+    ]
+
+    return [coords[i] for i in indices]
+
+
+def _distance_km(a, b):
+    """Haversine distance between two (lat, lon) coordinates."""
+
+    lat1, lon1 = a
+    lat2, lon2 = b
+
+    radius = 6371.0
+
+    p1 = math.radians(lat1)
+    p2 = math.radians(lat2)
+
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+
+    h = (
+        math.sin(dp / 2) ** 2
+        + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    )
+
+    return 2 * radius * math.asin(math.sqrt(h))
+
+
+def get_route_terrain(route):
+    """Retrieve sampled elevation and calculate approximate elevation gain."""
+
+    points = _sample_route_coordinates(route, max_points=15)
+
+    if len(points) < 2:
+        return {"available": False, "message": "Route coordinates unavailable."}
+
+    try:
+        url = "https://api.open-meteo.com/v1/elevation"
+
+        params = {
+            "latitude": ",".join(str(p[0]) for p in points),
+            "longitude": ",".join(str(p[1]) for p in points)
+        }
+
+        response = requests.get(url, params=params, timeout=TIMEOUT)
+        response.raise_for_status()
+
+        elevations = response.json().get("elevation", [])
+
+        if len(elevations) != len(points):
+            raise ValueError("Incomplete elevation response.")
+
+        valid = [
+            (point, float(elevation))
+            for point, elevation in zip(points, elevations)
+            if elevation is not None
+        ]
+
+        if len(valid) < 2:
+            raise ValueError("Not enough elevation samples.")
+
+        values = [item[1] for item in valid]
+
+        gain = sum(
+            max(0, values[i] - values[i - 1])
+            for i in range(1, len(values))
+        )
+
+        loss = sum(
+            max(0, values[i - 1] - values[i])
+            for i in range(1, len(values))
+        )
+
+        return {
+            "available": True,
+            "elevation_gain_m": round(gain),
+            "elevation_loss_m": round(loss),
+            "minimum_elevation_m": round(min(values)),
+            "maximum_elevation_m": round(max(values)),
+            "profile": pd.DataFrame({
+                "Sample": range(1, len(values) + 1),
+                "Elevation (m)": values
+            }),
+            "note": "Elevation is sampled along the route and is approximate."
+        }
+
+    except (requests.RequestException, ValueError, TypeError, KeyError) as e:
+        return {
+            "available": False,
+            "message": f"Elevation data unavailable: {e}"
+        }
+
+
+def get_route_weather(route, travel_date, duration=4):
+    """Estimate forecast conditions at several points along a route."""
+
+    points = _sample_route_coordinates(route, max_points=3)
+
+    if not points:
+        return {"available": False, "message": "Route coordinates unavailable."}
+
+    target = pd.Timestamp(travel_date)
+    end_date = target + pd.Timedelta(days=duration)
+
+    samples = []
+
+    for lat, lon in points:
+        try:
+            response = requests.get(
+                "https://api.open-meteo.com/v1/forecast",
+                params={
+                    "latitude": lat,
+                    "longitude": lon,
+                    "daily": (
+                        "temperature_2m_max,"
+                        "precipitation_sum,"
+                        "precipitation_probability_max,"
+                        "wind_speed_10m_max"
+                    ),
+                    "timezone": "auto",
+                    "forecast_days": 16
+                },
+                headers=HEADERS,
+                timeout=TIMEOUT
+            )
+
+            response.raise_for_status()
+            daily = response.json().get("daily", {})
+
+            if not daily.get("time"):
+                continue
+
+            df = pd.DataFrame({
+                "date": pd.to_datetime(daily["time"]),
+                "temperature_max": daily.get("temperature_2m_max", []),
+                "precipitation": daily.get("precipitation_sum", []),
+                "rain_probability": daily.get(
+                    "precipitation_probability_max", []
+                ),
+                "wind_speed_max": daily.get("wind_speed_10m_max", [])
+            })
+
+            df = df[
+                (df["date"] >= target)
+                & (df["date"] < end_date)
+            ]
+
+            if not df.empty:
+                samples.append(df)
+
+        except (requests.RequestException, ValueError, TypeError):
+            continue
+
+    if not samples:
+        return {
+            "available": False,
+            "message": (
+                "No forecast data available for the selected dates. "
+                "The date may be outside the forecast window."
+            )
+        }
+
+    combined = pd.concat(samples, ignore_index=True)
+
+    return {
+        "available": True,
+        "average_max_temperature_c": round(
+            combined["temperature_max"].mean(), 1
+        ),
+        "average_daily_rainfall_mm": round(
+            combined["precipitation"].mean(), 1
+        ),
+        "average_total_rainfall_mm": round(
+            combined.groupby("date")["precipitation"].mean().sum(), 1
+        ),
+        "maximum_rain_probability_percent": round(
+            combined["rain_probability"].max(), 1
+        ),
+        "maximum_wind_kmh": round(
+            combined["wind_speed_max"].max(), 1
+        ),
+        "forecast_days_available": int(
+            combined["date"].nunique()
+        ),
+        "note": (
+            "Forecast sampled at up to three route locations. "
+            "Values are estimates, not observations at every point."
+        )
+    }
+
+
+def get_route_incidents(route, disasters, radius_km=5):
+    """Find georeferenced historical incidents near sampled route points."""
+
+    points = _sample_route_coordinates(route, max_points=15)
+
+    if disasters is None or disasters.empty:
+        return {
+            "available": False,
+            "message": "Historical disaster records are unavailable."
+        }
+
+    if not {"latitude", "longitude"}.issubset(disasters.columns):
+        return {
+            "available": False,
+            "message": "Incident coordinates are not available in the records."
+        }
+
+    valid = disasters.dropna(subset=["latitude", "longitude"]).copy()
+
+    if valid.empty:
+        return {
+            "available": False,
+            "message": "No records with usable coordinates were returned."
+        }
+
+    nearby = []
+
+    for _, incident in valid.iterrows():
+        try:
+            incident_point = (
+                float(incident["latitude"]),
+                float(incident["longitude"])
+            )
+
+            nearest_distance = min(
+                _distance_km(point, incident_point)
+                for point in points
+            )
+
+            if nearest_distance <= radius_km:
+                row = incident.to_dict()
+                row["distance_from_route_km"] = round(nearest_distance, 2)
+                nearby.append(row)
+
+        except (TypeError, ValueError):
+            continue
+
+    result_df = pd.DataFrame(nearby)
+
+    return {
+        "available": True,
+        "nearby_count": len(result_df),
+        "records_with_coordinates": len(valid),
+        "records_without_coordinates": len(disasters) - len(valid),
+        "incidents": result_df.sort_values(
+            "distance_from_route_km"
+        ) if not result_df.empty else result_df,
+        "radius_km": radius_km,
+        "note": (
+            "These are historical records within the selected distance "
+            "of sampled route points. They do not indicate current danger."
+        )
+    }
+
+
+def get_route_details(route, travel_date, duration, disasters):
+    """Collect terrain, weather and historical incident information."""
+
+    return {
+        "terrain": get_route_terrain(route),
+        "weather": get_route_weather(route, travel_date, duration),
+        "incidents": get_route_incidents(route, disasters)
+    }

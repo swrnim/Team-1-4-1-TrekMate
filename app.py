@@ -8,7 +8,8 @@ from streamlit_folium import st_folium
 from data_sources import (
     get_weather_forecast,
     get_district_from_coordinates,
-    get_bipad_records
+    get_bipad_records,
+    get_route_details
 )
 from route_engine import get_trekking_routes
 from risk_model import predict_risks, load_risk_models
@@ -143,6 +144,7 @@ for key, value in defaults.items():
 with st.sidebar:
 
     st.header("Trek Details")
+    
 
     st.subheader("Location Selection")
 
@@ -358,6 +360,18 @@ if submitted:
 
                 # 3. Retrieve historical disaster records
                 disasters = get_bipad_records()
+                # 3b. Collect terrain, weather and incident details for each route
+                route_details = []
+
+                for route in routes:
+                    details = get_route_details(
+                        route=route,
+                        travel_date=travel_date,
+                        duration=int(duration),
+                        disasters=disasters
+                    )
+
+                    route_details.append(details)
 
                 # 4. Identify destination district
                 district = get_district_from_coordinates(
@@ -381,6 +395,7 @@ if submitted:
                     "start": start,
                     "destination": destination,
                     "routes": routes,
+                    "route_details": route_details,
                     "weather": weather,
                     "disasters": disasters,
                     "risk": risk,
@@ -406,45 +421,393 @@ if data:
     c2.metric("Planned duration", f'{data["duration"]} days')
     c3.metric("Route options", len(data["routes"]))
 
-    tab_map, tab_weather, tab_risk, tab_itinerary = st.tabs(
-        ["🗺️ Routes & map", "🌦️ Weather", "⚠️ Risk assessment", "🧭 AI itinerary"]
+    tab_map, tab_weather, tab_risk = st.tabs(
+        ["🗺️ Routes & map", "🌦️ Weather", "⚠️ Risk assessment"]
     )
 
     with tab_map:
-        st.markdown("### Trekking route comparison")
-        if data["routes"]:
+
+        st.markdown("### 🗺️ Trekking Route Comparison")
+
+        routes = data["routes"]
+
+        if routes:
+
+            # Identify shortest and fastest routes
+            shortest_index = min(
+                range(len(routes)),
+                key=lambda i: routes[i]["distance_km"]
+            )
+
+            fastest_index = min(
+                range(len(routes)),
+                key=lambda i: routes[i]["duration_hours"]
+            )
+
+            # --------------------------------
+            # ROUTE HIGHLIGHTS
+            # --------------------------------
+
+            st.markdown("#### Route highlights")
+
+            col1, col2 = st.columns(2)
+
+            with col1:
+                st.success(
+                    f"🏆 Shortest Route: Option {shortest_index + 1}\n\n"
+                    f'{routes[shortest_index]["distance_km"]:.2f} km'
+                )
+
+            with col2:
+                st.info(
+                    f"⏱️ Fastest Route: Option {fastest_index + 1}\n\n"
+                    f'{routes[fastest_index]["duration_hours"]:.2f} hours'
+                )
+
+            st.divider()
+
+            # --------------------------------
+            # COMPARISON TABLE
+            # --------------------------------
+
+            st.markdown("#### Compare available routes")
+
+            
             route_rows = []
-            for i, route in enumerate(data["routes"], start=1):
+
+            details_list = data.get("route_details", [])
+
+            for i, route in enumerate(routes):
+
+                details = (
+                    details_list[i]
+                    if i < len(details_list)
+                    else {}
+                )
+
+                terrain = details.get("terrain", {})
+                weather_details = details.get("weather", {})
+                incidents = details.get("incidents", {})
+
                 route_rows.append({
-                    "Route": f"Option {i}",
-                    "Distance (km)": round(route["distance_km"], 1),
-                    "Estimated walking time (hrs)": round(route["duration_hours"], 1),
-                    "Source": route["source"]
+                    "Route": f"Option {i + 1}",
+                    "Distance (km)": round(route["distance_km"], 2),
+                    "Walking time (hrs)": round(route["duration_hours"], 2),
+
+                    "Elevation gain (m)": (
+                        terrain.get("elevation_gain_m", "Unavailable")
+                        if terrain.get("available") else "Unavailable"
+                    ),
+
+                    "Average temperature (°C)": (
+                        weather_details.get("average_max_temperature_c", "Unavailable")
+                        if weather_details.get("available") else "Unavailable"
+                    ),
+
+                    "Total forecast rainfall (mm)": (
+                        weather_details.get("average_total_rainfall_mm", "Unavailable")
+                        if weather_details.get("available") else "Unavailable"
+                    )
                 })
-            st.dataframe(pd.DataFrame(route_rows), use_container_width=True, hide_index=True)
+
+            comparison_df = pd.DataFrame(route_rows)
+
+            st.dataframe(
+                comparison_df,
+                use_container_width=True,
+                hide_index=True
+            )
+
+
+            st.caption(
+                "Walking time is estimated using an average speed of "
+                "3 km/h. Actual trekking times depend on terrain, "
+                "altitude, weather and individual fitness."
+            )
+
+            st.divider()
+
+            # --------------------------------
+            # SELECT A ROUTE
+            # --------------------------------
+
+            st.markdown("#### Select a route")
+
+            route_options = [
+                f"Option {i + 1} - {route['distance_km']:.2f} km"
+                for i, route in enumerate(routes)
+            ]
+
+            selected_route_label = st.radio(
+                "Choose a route to inspect:",
+                route_options,
+                horizontal=True,
+                key=f"route_choice_{st.session_state.map_version}"
+            )
+
+            selected_index = route_options.index(selected_route_label)
+            selected_route = routes[selected_index]
+           
+           # Selected route details
+            c1, c2, c3 = st.columns(3)
+
+            c1.metric(
+                "Selected distance",
+                f'{selected_route["distance_km"]:.2f} km'
+            )
+
+            c2.metric(
+                "Estimated walking time",
+                f'{selected_route["duration_hours"]:.2f} hrs'
+            )
+
+            c3.metric(
+                "Route position",
+                f'{selected_index + 1} of {len(routes)}'
+            )
+
+
+            # =================================
+            # SELECTED ROUTE DETAILS
+            # =================================
+
+            details_list = data.get("route_details", [])
+
+            if selected_index < len(details_list):
+
+                details = details_list[selected_index]
+
+                terrain = details.get("terrain", {})
+                route_weather = details.get("weather", {})
+                incidents = details.get("incidents", {})
+
+            else:
+
+                st.warning(
+                    "Terrain, weather and historical incident details "
+                    "could not be generated for this route."
+                )
+
+                terrain = {}
+                route_weather = {}
+                incidents = {}
+
+            st.divider()
+            st.markdown("### 🏔️ Terrain Information")
+
+            if terrain["available"]:
+
+                c1, c2, c3, c4 = st.columns(4)
+
+                c1.metric(
+                    "Elevation gain",
+                    f'{terrain["elevation_gain_m"]} m'
+                )
+
+                c2.metric(
+                    "Elevation loss",
+                    f'{terrain["elevation_loss_m"]} m'
+                )
+
+                c3.metric(
+                    "Lowest point",
+                    f'{terrain["minimum_elevation_m"]} m'
+                )
+
+                c4.metric(
+                    "Highest point",
+                    f'{terrain["maximum_elevation_m"]} m'
+                )
+
+                st.markdown("#### Elevation profile")
+
+                profile = terrain["profile"].set_index("Sample")
+
+                st.area_chart(profile)
+
+                st.caption(terrain["note"])
+
+            else:
+                st.warning(terrain["message"])
+
+
+            # =================================
+            # ROUTE WEATHER
+            # =================================
+
+            st.divider()
+            st.markdown("### 🌦️ Weather Along the Route")
+
+            if route_weather["available"]:
+
+                c1, c2, c3 = st.columns(3)
+
+                c1.metric(
+                    "Average maximum temperature",
+                    f'{route_weather["average_max_temperature_c"]} °C'
+                )
+
+                c2.metric(
+                    "Total forecast rainfall",
+                    f'{route_weather["average_total_rainfall_mm"]} mm'
+                )
+
+                c3.metric(
+                    "Maximum rain probability",
+                    f'{route_weather["maximum_rain_probability_percent"]}%'
+                )
+
+                c1, c2 = st.columns(2)
+
+                c1.metric(
+                    "Maximum forecast wind",
+                    f'{route_weather["maximum_wind_kmh"]} km/h'
+                )
+
+                c2.metric(
+                    "Forecast days available",
+                    route_weather["forecast_days_available"]
+                )
+
+                st.caption(route_weather["note"])
+
+            else:
+                st.warning(route_weather["message"])
+
+
+            # =================================
+            # HISTORICAL DISASTER INFORMATION
+            # =================================
+
+            st.divider()
+            st.markdown("### ⚠️ Historical Disaster Incidents")
+
+            if incidents["available"]:
+
+                st.metric(
+                    "Recorded incidents within 5 km of sampled route points",
+                    incidents["nearby_count"]
+                )
+
+                st.caption(
+                    f'{incidents["records_with_coordinates"]} records had coordinates; '
+                    f'{incidents["records_without_coordinates"]} did not.'
+                )
+
+                if not incidents["incidents"].empty:
+
+                    st.dataframe(
+                        incidents["incidents"][
+                            [
+                                "title",
+                                "hazard",
+                                "district",
+                                "date",
+                                "distance_from_route_km"
+                            ]
+                        ].rename(columns={
+                            "title": "Incident",
+                            "hazard": "Hazard type",
+                            "district": "District",
+                            "date": "Date",
+                            "distance_from_route_km": "Distance from route (km)"
+                        }),
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                else:
+                    st.info(
+                        "No georeferenced incidents were found within the selected "
+                        "5 km search radius. This does not mean the route is hazard-free."
+                    )
+
+                st.caption(incidents["note"])
+
+            else:
+                st.warning(incidents["message"])
+
+
+            c2.metric(
+                "Estimated walking time",
+                f'{selected_route["duration_hours"]:.2f} hrs'
+            )
+
+            c3.metric(
+                "Route position",
+                f'{selected_index + 1} of {len(routes)}'
+            )
+
+            # --------------------------------
+            # ROUTE MAP
+            # --------------------------------
+
+            st.markdown("#### Visual route comparison")
 
             m = folium.Map(
-                location=[data["start"]["lat"], data["start"]["lon"]],
-                zoom_start=10, tiles="OpenStreetMap"
+                location=[
+                    data["start"]["lat"],
+                    data["start"]["lon"]
+                ],
+                zoom_start=10,
+                tiles="OpenStreetMap"
             )
+
+            # Start marker
             folium.Marker(
                 [data["start"]["lat"], data["start"]["lon"]],
-                tooltip="Start: " + data["start_name"], icon=folium.Icon(color="green")
+                tooltip="Starting location",
+                popup=data["start_name"],
+                icon=folium.Icon(color="green")
             ).add_to(m)
+
+            # Destination marker
             folium.Marker(
-                [data["destination"]["lat"], data["destination"]["lon"]],
-                tooltip="Destination: " + data["destination_name"], icon=folium.Icon(color="red")
+                [
+                    data["destination"]["lat"],
+                    data["destination"]["lon"]
+                ],
+                tooltip="Destination",
+                popup=data["destination_name"],
+                icon=folium.Icon(color="red")
             ).add_to(m)
+
             colors = ["blue", "purple", "orange"]
-            for i, route in enumerate(data["routes"]):
+
+            for i, route in enumerate(routes):
+
+                is_selected = i == selected_index
+
                 folium.PolyLine(
-                    route["coordinates"], color=colors[i % len(colors)], weight=5,
-                    opacity=0.8, tooltip=f'Option {i+1}: {route["distance_km"]:.1f} km'
+                    route["coordinates"],
+                    color=colors[i % len(colors)],
+                    weight=8 if is_selected else 4,
+                    opacity=1.0 if is_selected else 0.55,
+                    tooltip=(
+                        f'Option {i + 1}: '
+                        f'{route["distance_km"]:.2f} km'
+                    )
                 ).add_to(m)
-            st_folium(m, use_container_width=True, height=500)
-            st.caption("Map data © OpenStreetMap contributors. Route geometry is supplied by BRouter using OSM data.")
+
+            st_folium(
+                m,
+                use_container_width=True,
+                height=550,
+                key=f"comparison_map_{st.session_state.map_version}_{selected_index}"
+            )
+
+            st.caption(
+                "Map data © OpenStreetMap contributors. "
+                "Route geometry supplied by BRouter."
+            )
+
         else:
-            st.info("No route geometry was returned. Confirm the place names or try a nearby trekking waypoint.")
+
+            st.warning(
+                "No alternative routes were returned. "
+                "Try selecting different locations."
+            )
+
 
     with tab_weather:
 
@@ -639,31 +1002,6 @@ if data:
                         + ", ".join(risk["missing_features"])
                     )
 
-        if not data["disasters"].empty:
-
-            st.markdown("### Historical disaster records")
-
-            st.dataframe(
-                data["disasters"].head(10),
-                use_container_width=True,
-                hide_index=True
-            )
-
-
-
-    with tab_itinerary:
-        st.markdown("### Suggested itinerary")
-        if st.button("Generate itinerary and hazard notes"):
-            with st.spinner("Preparing itinerary..."):
-                result = make_itinerary(
-                    data["start_name"], data["destination_name"], data["travel_date"],
-                    data["duration"], data["routes"], data["weather"], data["risk"]
-                )
-                st.session_state["itinerary_result"] = result
-        if st.session_state.get("itinerary_result"):
-            st.markdown(st.session_state["itinerary_result"])
-        else:
-            st.info("Generate a draft itinerary. The LLM will be used if OPENAI_API_KEY is configured; otherwise a local template is shown.")
 else:
     st.info(
     "Select your starting location and destination on the map, "

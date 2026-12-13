@@ -40,7 +40,7 @@ def get_trekking_routes(start: dict, destination: dict):
     """
     lonlats = f'{start["lon"]},{start["lat"]}|{destination["lon"]},{destination["lat"]}'
     routes = []
-    for alternative in range(3):
+    for alternative in range(4):
         params = {
             "lonlats": lonlats, "profile": "trekking",
             "alternativeidx": alternative, "format": "geojson"
